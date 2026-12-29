@@ -246,6 +246,35 @@ class Database(SemanticStorage):
     def source(self, chat_id: int):
         return self.conn.execute("SELECT * FROM sources WHERE chat_id=?", (chat_id,)).fetchone()
 
+    def source_for_card(self, lead_id: int, bot_message_id: int):
+        return self.conn.execute("""SELECT s.* FROM leads l
+            JOIN messages m ON m.id=l.message_id JOIN sources s ON s.chat_id=m.chat_id
+            WHERE l.id=? AND l.bot_message_id=?""", (lead_id, bot_message_id)).fetchone()
+
+    def exclude_source(self, chat_id: int) -> bool:
+        """Stop intake and retire unsent work together, even across a quick resume."""
+        with self.conn:
+            changed = self.conn.execute("""UPDATE sources SET enabled=0,analysis_enabled=0,
+                pause_reason='excluded',paused_at=datetime('now') WHERE chat_id=? AND enabled=1""",
+                (chat_id,)).rowcount
+            if not changed:
+                return False
+            self.conn.execute("""UPDATE notifications SET status='superseded'
+                WHERE status='pending' AND lead_id IN (
+                    SELECT l.id FROM leads l JOIN messages m ON m.id=l.message_id WHERE m.chat_id=?
+                )""", (chat_id,))
+            # A late Jev response will see the existing decision in complete_semantic.
+            self.conn.execute("""INSERT OR IGNORE INTO message_semantics
+                (message_id,label,reason,confidence,policy)
+                SELECT id,'archived','source_excluded',1,'manual' FROM messages
+                WHERE chat_id=? AND status='semantic_pending'""", (chat_id,))
+            self.conn.execute("""UPDATE semantic_jobs SET state='done',last_error=NULL
+                WHERE message_id IN (SELECT id FROM messages WHERE chat_id=? AND status='semantic_pending')""",
+                (chat_id,))
+            self.conn.execute("""UPDATE messages SET status='archived',explanation='source_excluded'
+                WHERE chat_id=? AND status='semantic_pending'""", (chat_id,))
+            return True
+
     def source_chat(self, chat_id: int) -> Chat | None:
         r=self.source(chat_id)
         return Chat(id=r["internal_id"] or str(chat_id),name=r["name"] or str(chat_id),
@@ -260,7 +289,7 @@ class Database(SemanticStorage):
                     paused_at=NULL,observed_seconds=0,quality_since=datetime('now') WHERE chat_id=?""", (chat_id,))
             else:
                 cur=self.conn.execute("""UPDATE sources SET analysis_enabled=0,pause_reason=?,
-                    paused_at=datetime('now') WHERE chat_id=?""", (reason,chat_id))
+                    paused_at=datetime('now') WHERE chat_id=? AND enabled=1""", (reason,chat_id))
             return cur.rowcount>0
 
     def set_source_pinned(self, chat_id: int, pinned: bool) -> bool:
@@ -389,6 +418,10 @@ class Database(SemanticStorage):
             (max_attempts,),
         ).fetchall()
 
+    def notification_pending(self, notification_id: int) -> bool:
+        return self.conn.execute("SELECT 1 FROM notifications WHERE id=? AND status='pending'",
+                                 (notification_id,)).fetchone() is not None
+
     def mark_notification_sent(self, notification_id: int) -> None:
         with self.conn:
             self.conn.execute(
@@ -399,7 +432,7 @@ class Database(SemanticStorage):
     def mark_notification_failed(self, notification_id: int, error: str, final: bool = False) -> None:
         with self.conn:
             self.conn.execute(
-                "UPDATE notifications SET attempts=attempts+1, last_error=?, status=? WHERE id=?",
+                "UPDATE notifications SET attempts=attempts+1, last_error=?, status=? WHERE id=? AND status='pending'",
                 (error[:500], "failed" if final else "pending", notification_id),
             )
 

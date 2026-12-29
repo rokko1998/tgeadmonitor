@@ -91,7 +91,7 @@ class SemanticStorage:
     def retry_semantic(self, message_id: int, code: str, delay: float, *, terminal: bool = False) -> None:
         with self.conn:
             self.conn.execute("""UPDATE semantic_jobs SET state=?,attempts=attempts+1,
-                next_attempt=?,last_error=? WHERE message_id=?""",
+                next_attempt=?,last_error=? WHERE message_id=? AND state<>'done'""",
                 ("failed" if terminal else "queued", time.time()+delay, code, message_id))
 
     def cached_semantic(self, cache_key: str):
@@ -137,6 +137,7 @@ class SemanticStorage:
         if not key:
             return None
         r = self.conn.execute("""SELECT k.lead_id FROM opportunity_keys k JOIN leads l ON l.id=k.lead_id
+            JOIN messages m ON m.id=l.message_id JOIN sources s ON s.chat_id=m.chat_id AND s.enabled=1
             WHERE k.key=? AND k.last_seen>=datetime('now','-7 days') AND l.status<>'rejected'""", (key,)).fetchone()
         return int(r["lead_id"]) if r else None
 
@@ -200,7 +201,7 @@ class SemanticStorage:
     def indirect_since(self, since: str, until: str):
         return self.conn.execute("""SELECT l.id,l.status,l.product,m.original_text,m.message_url,
             s.name AS chat_name FROM leads l JOIN messages m ON m.id=l.message_id
-            LEFT JOIN sources s ON s.chat_id=m.chat_id
+            JOIN sources s ON s.chat_id=m.chat_id AND s.enabled=1
             WHERE l.lead_type='indirect' AND l.status<>'rejected' AND l.created_at>=? AND l.created_at<?
             ORDER BY l.created_at,l.id""", (since,until)).fetchall()
 

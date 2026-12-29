@@ -115,6 +115,10 @@ class ChatManager:
         if getattr(entity,"left",False):
             raise ApprovalPending
         chat_id = utils.get_peer_id(entity)
+        source = self.db.source(chat_id)
+        if source and source["pause_reason"] == "excluded":
+            # A pending invite or an automatic retry must not undo an exclusion.
+            raise ValueError(f"Чат исключён из мониторинга. Чтобы вернуть его, отправь /resume {chat_id}")
         if chat_id in self.listener.resolved:
             self.db.set_source_analysis(chat_id, True)
             return self.listener.resolved[chat_id], False
@@ -137,6 +141,13 @@ class ChatManager:
         self.pipeline.register_chat(chat)
         self.listener.resolved[chat_id] = chat
         return chat, True
+
+    def exclude(self, chat_id: int) -> bool:
+        if not self.db.exclude_source(chat_id):
+            return False
+        self.listener.remove_chat(chat_id)
+        self.pipeline.chats.pop(chat_id, None)
+        return True
 
     async def resume(self, chat_id: int) -> bool:
         chat=self.db.source_chat(chat_id)

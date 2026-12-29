@@ -9,6 +9,11 @@ MAX_TEXT = 700
 def _esc(s: str | None) -> str:
     return html.escape(s or "", quote=False)
 
+def monitoring_button(lead_id: int, *, excluded: bool = False) -> dict:
+    if excluded:
+        return {"text": "↩️ Вернуть в мониторинг", "callback_data": f"restore:{lead_id}"}
+    return {"text": "🚫 Исключить из мониторинга", "callback_data": f"exclude:{lead_id}"}
+
 def build_notification(lead: LeadRecord, chat_name: str) -> dict:
     m = lead.message
     text = m.text if len(m.text) <= MAX_TEXT else m.text[:MAX_TEXT] + "…"
@@ -40,8 +45,9 @@ def build_notification(lead: LeadRecord, chat_name: str) -> dict:
         {"text": "✅ Полезно", "callback_data": f"lead:{lead.lead_id}"},
         {"text": "❌ Мусор", "callback_data": f"notlead:{lead.lead_id}"},
     ]
+    row3 = [monitoring_button(lead.lead_id)]
     return {"text": "\n".join(lines),
-            "reply_markup": {"inline_keyboard": [r for r in (row1, row2) if r]}}
+            "reply_markup": {"inline_keyboard": [r for r in (row1, row2, row3) if r]}}
 
 
 def build_indirect_digest(rows, period: str) -> list[dict]:

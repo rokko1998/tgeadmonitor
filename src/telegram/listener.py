@@ -31,7 +31,7 @@ class Listener:
         self._registered = False
         self.retry_after = 0.0
 
-    async def resolve_chat(self, chat: Chat) -> Chat | None:
+    async def resolve_chat(self, chat: Chat, *, expected_id: int | None = None) -> Chat | None:
         ref = chat.username if chat.username else chat.chat_id
         try:
             entity = await self.client.get_entity(ref)
@@ -45,7 +45,10 @@ class Listener:
         if not isinstance(entity, (Channel, TelegramChat)) or getattr(entity, "left", False):
             log.warning("SOURCE_NOT_JOINED %s", chat.id)
             return None
-        chat.chat_id = utils.get_peer_id(entity)
+        peer_id = utils.get_peer_id(entity)
+        if not chat.enabled or (expected_id is not None and peer_id != expected_id):
+            return None
+        chat.chat_id = peer_id
         if not chat.username:
             chat.username = getattr(entity, "username", None)
         self.resolved[chat.chat_id] = chat
@@ -57,7 +60,7 @@ class Listener:
         for chat in self.chats:
             if self.retry_after > time.time():
                 break
-            if chat.chat_id in self.resolved or (chat.username and any(
+            if not chat.enabled or chat.chat_id in self.resolved or (chat.username and any(
                 (c.username or "").lower() == chat.username.lower() for c in self.resolved.values()
             )):
                 continue
@@ -67,12 +70,21 @@ class Listener:
         return ok
 
     async def add_chat(self, chat: Chat) -> Chat:
-        resolved = await self.resolve_chat(chat)
+        # A username may now point to a different chat than the one on the card.
+        resolved = await self.resolve_chat(chat, expected_id=chat.chat_id)
         if not resolved:
             raise ValueError(f"Could not resolve {chat.id}")
         if all(c.chat_id != resolved.chat_id for c in self.chats):
             self.chats.append(resolved)
         return resolved
+
+    def remove_chat(self, chat_id: int) -> None:
+        self.resolved.pop(chat_id, None)
+        # A background resolve_chats pass may still be iterating the old list.
+        for chat in self.chats:
+            if chat.chat_id == chat_id:
+                chat.enabled = False
+        self.chats = [chat for chat in self.chats if chat.chat_id != chat_id]
 
     def register(self) -> None:
         if self._registered:

@@ -12,7 +12,7 @@ import aiohttp
 from src.metrics import Metrics
 from src.storage.database import Database
 from src.telegram.chat_links import extract_links, parse_link
-from src.telegram.formatter import build_indirect_digest
+from src.telegram.formatter import build_indirect_digest, monitoring_button
 from src.reporting import format_monthly_report
 from src.time_utils import MSK, month_bounds
 from src.storage.database import _utc
@@ -39,7 +39,10 @@ HELP = (
     "Явную рекламу отсекаю до платной проверки Jev.\n"
     "В карточке можно открыть исходное сообщение и написать автору, если у него есть @имя. "
     "Нажми «✅ Полезно» или «❌ Мусор»: оценка сохранится для анализа качества. "
-    "Отмеченное мусором не попадёт в следующую сводку. Оценку можно изменить повторным нажатием.\n\n"
+    "Отмеченное мусором не попадёт в следующую сводку. Оценку можно изменить повторным нажатием.\n"
+    "«🚫 Исключить из мониторинга» отключает весь чат для всех операторов. "
+    "Новые сообщения не сохраняются и не проверяются. История остаётся, аккаунт не выходит из чата. "
+    "Для отмены нажми «↩️ Вернуть в мониторинг» на этой же карточке или отправь /resume ID.\n\n"
     "КОМАНДЫ\n"
     "/help — эта инструкция.\n"
     "/chats — список чатов, их номера, режим и качество за период наблюдения.\n"
@@ -135,6 +138,9 @@ class Notifier:
                 pass
 
     async def _send_row(self, row: Any) -> None:
+        # An operator may have excluded the source while the previous card was sending.
+        if not self.db.notification_pending(row["id"]):
+            return
         payload = json.loads(row["payload"])
         try:
             result = await self.api(
@@ -257,7 +263,8 @@ class Notifier:
             pending=self.db.conn.execute("SELECT COUNT(*) FROM source_seeds WHERE resolved_chat_id IS NULL").fetchone()[0]
             lines=[f"Источников в БД: {len(chats)}. Подключено сейчас: {len(resolved)}. Ожидает доступа/разрешения имени: {pending}."]
             for c in chats:
-                status=("⛔ Отключён" if not c["enabled"] else "⏳ Нет подключения" if c["chat_id"] not in resolved
+                status=("🚫 Исключён" if c["pause_reason"]=="excluded" else
+                        "⛔ Отключён" if not c["enabled"] else "⏳ Нет подключения" if c["chat_id"] not in resolved
                         else "✅ Jev" if c["analysis_enabled"] else "⏸ Архив без Jev")
                 lines.append(f"{status} · {c['name']} ({c['chat_id']}) · полезных: {c['useful']} / уникальных: {c['unique_messages']}"+(" · 🔒" if c["pinned"] else ""))
             if pending:
@@ -322,18 +329,67 @@ class Notifier:
         still_member = status == "member" or (status == "restricted" and member.get("is_member") is True)
         return bool(still_member and self.db.is_operator(self.owner,sender["id"]))
 
+    async def _answer_callback(self, cb: dict, text: str) -> None:
+        try:
+            await self.api("answerCallbackQuery", callback_query_id=cb["id"], text=text)
+        except (aiohttp.ClientError, asyncio.TimeoutError, BotApiError):
+            # Expired callbacks cannot be answered. Do not replay a saved action forever.
+            log.warning("Could not acknowledge Telegram callback")
+
     async def _handle_callback(self, cb: dict) -> None:
-        cb_id = cb["id"]
         if not await self._authorized(cb.get("from", {}), cb.get("message", {}).get("chat", {}).get("id")):
-            await self.api("answerCallbackQuery", callback_query_id=cb_id, text="Нет доступа")
+            await self._answer_callback(cb, "Нет доступа")
             return
-        action, _, lead_id = (cb.get("data") or "").partition(":")
-        if action not in FEEDBACK or not lead_id.isdigit():
-            await self.api("answerCallbackQuery", callback_query_id=cb_id)
+        action, _, value = (cb.get("data") or "").partition(":")
+        if not (value.isascii() and value.isdigit() and len(value) <= 19 and 0 < int(value) < 2**63):
+            await self._answer_callback(cb, "Некорректная кнопка")
+            return
+        lead_id = int(value)
+        if action in {"exclude", "restore"}:
+            await self._monitoring_callback(cb, action, lead_id)
+            return
+        if action not in FEEDBACK:
+            await self._answer_callback(cb, "Неизвестная кнопка")
             return
         status, label = FEEDBACK[action]
-        ok = self.db.set_feedback(int(lead_id), status)
+        ok = self.db.set_feedback(lead_id, status)
         if ok:
             self.metrics.inc("true_positive" if status == "confirmed" else "false_positive")
-        await self.api("answerCallbackQuery", callback_query_id=cb_id,
-                       text=label if ok else "Лид не найден")
+        await self._answer_callback(cb, label if ok else "Лид не найден")
+
+    async def _monitoring_callback(self, cb: dict, action: str, lead_id: int) -> None:
+        message = cb["message"]
+        source = self.db.source_for_card(lead_id, message.get("message_id"))
+        if not source or not self.chat_manager:
+            await self._answer_callback(cb, "Источник карточки недоступен")
+            return
+        chat_id = source["chat_id"]
+        excluded = action == "exclude"
+        if excluded:
+            changed = self.chat_manager.exclude(chat_id)
+            label = "Чат исключён из мониторинга" if changed else "Чат уже отключён"
+            label += f". Вернуть командой /resume {chat_id}"
+        elif source["enabled"]:
+            label = "Чат уже подключён"
+        else:
+            try:
+                restored = await self.chat_manager.resume(chat_id)
+            except (ValueError, OSError, asyncio.TimeoutError):
+                restored = False
+            if not restored:
+                await self._answer_callback(cb, "Не удалось подключиться к чату. Проверь доступ и повтори позже.")
+                return
+            label = "Чат снова в мониторинге"
+
+        await self._answer_callback(cb, label)
+        keyboard = message.get("reply_markup", {}).get("inline_keyboard", [])
+        replacement = monitoring_button(lead_id, excluded=excluded)
+        updated = [[replacement if b.get("callback_data") == cb["data"] else b for b in row]
+                   for row in keyboard]
+        if updated == keyboard:
+            return
+        try:
+            await self.api("editMessageReplyMarkup", chat_id=self.owner, message_id=message["message_id"],
+                           reply_markup={"inline_keyboard": updated})
+        except (aiohttp.ClientError, asyncio.TimeoutError, BotApiError):
+            log.warning("Could not refresh monitoring button for lead %s", lead_id)
