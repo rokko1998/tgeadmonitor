@@ -31,8 +31,25 @@ class Listener:
         self._registered = False
         self.retry_after = 0.0
 
-    async def resolve_chat(self, chat: Chat, *, expected_id: int | None = None) -> Chat | None:
-        ref = chat.username if chat.username else chat.chat_id
+    def resolve_dialogs(self, dialogs) -> list[Chat]:
+        """Restore known members by peer ID, without making a username request per chat."""
+        members = {d.id: d.entity for d in dialogs
+                   if isinstance(d.entity, (Channel, TelegramChat))
+                   and not getattr(d.entity, "left", False)
+                   and not getattr(d.entity, "deactivated", False)
+                   and not getattr(d.entity, "migrated_to", None)}
+        available = []
+        for chat in self.chats:
+            if not chat.enabled or chat.chat_id not in members or chat.chat_id in self.resolved:
+                continue
+            entity = members[chat.chat_id]
+            chat.username = getattr(entity, "username", None)
+            self.resolved[chat.chat_id] = chat
+            available.append(chat)
+        return available
+
+    async def resolve_chat(self, chat: Chat, *, by_id: bool = False) -> Chat | None:
+        ref = chat.chat_id if by_id or not chat.username else chat.username
         try:
             entity = await self.client.get_entity(ref)
         except FloodWaitError as exc:
@@ -46,11 +63,10 @@ class Listener:
             log.warning("SOURCE_NOT_JOINED %s", chat.id)
             return None
         peer_id = utils.get_peer_id(entity)
-        if not chat.enabled or (expected_id is not None and peer_id != expected_id):
+        if not chat.enabled or (chat.chat_id is not None and peer_id != chat.chat_id):
             return None
         chat.chat_id = peer_id
-        if not chat.username:
-            chat.username = getattr(entity, "username", None)
+        chat.username = getattr(entity, "username", None)
         self.resolved[chat.chat_id] = chat
         log.info("SOURCE_OK %s -> %s type=%s", chat.id, chat.chat_id, chat.source_type)
         return chat
@@ -70,8 +86,8 @@ class Listener:
         return ok
 
     async def add_chat(self, chat: Chat) -> Chat:
-        # A username may now point to a different chat than the one on the card.
-        resolved = await self.resolve_chat(chat, expected_id=chat.chat_id)
+        # A username can change hands. Restore a known source using the cached peer ID.
+        resolved = await self.resolve_chat(chat, by_id=chat.chat_id is not None)
         if not resolved:
             raise ValueError(f"Could not resolve {chat.id}")
         if all(c.chat_id != resolved.chat_id for c in self.chats):

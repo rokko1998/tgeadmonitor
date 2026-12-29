@@ -1,13 +1,19 @@
 """Exercise a delivered lead card with a real SQLite queue and offline Telegram clients."""
 import asyncio
 import json
+import time
+from dataclasses import replace
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from telethon.errors import FloodWaitError
 from telethon.tl.types import Channel, ChatPhotoEmpty
 
 from src.config.loader import Chat
+from src.main import resolve_sources
+from src.maintenance import Maintenance
 from src.processing.pipeline import Pipeline
 from src.processing.semantic_policy import SemanticDecision
 from src.processing.semantic_worker import SemanticWorker
@@ -96,7 +102,7 @@ def test_exclude_and_restore_from_same_card(bot, db, settings, label):
     manager.pipeline.handle(incoming(3))
     assert db.message_exists(SOURCE, 3)
     click(bot, undo)
-    manager.client.get_entity.assert_awaited_once()
+    manager.client.get_entity.assert_awaited_once_with(SOURCE)
 
 
 @pytest.mark.parametrize("params", [
@@ -162,3 +168,51 @@ def test_telegram_edit_failure_does_not_replay_or_undo_exclusion(bot, db, settin
     bot.api.side_effect = [{"status": "administrator"}, BotApiError("expired"), BotApiError("unchanged")]
     click(bot, markup)
     assert not db.source(SOURCE)["enabled"]
+
+
+def test_restart_during_lookup_limit_restores_members_but_not_excluded_chats(bot, db):
+    manager = bot.chat_manager
+    member = manager.client.get_entity.return_value
+    dialog = SimpleNamespace(id=SOURCE, entity=member)
+    manager.client.get_entity.side_effect = FloodWaitError(request=None, capture=120)
+    listener = Listener(manager.client, db.runtime_sources(), manager.pipeline.handle)
+    assert asyncio.run(resolve_sources(listener, db)) == []
+    assert float(db.runtime_value("source_resolve_after")) > time.time()
+    manager.client.reset_mock()
+    member.username = "renamed_chat"
+    restarted = Listener(manager.client, db.runtime_sources(), manager.pipeline.handle)
+    restored, = asyncio.run(resolve_sources(restarted, db, [dialog]))
+    assert restored.chat_id == SOURCE and restored.username == "renamed_chat"
+    assert set(restarted.resolved) == {SOURCE}
+    assert manager.exclude(SOURCE)
+    restarted.remove_chat(SOURCE)
+    assert asyncio.run(resolve_sources(restarted, db, [dialog])) == []
+    assert not restarted.resolved
+    manager.client.get_entity.assert_not_awaited()
+
+
+def test_dialog_preload_ignores_chats_the_account_has_left(bot, db):
+    manager = bot.chat_manager
+    member = manager.client.get_entity.return_value
+    member.left = True
+    listener = Listener(manager.client, db.runtime_sources(), manager.pipeline.handle)
+    assert not listener.resolve_dialogs([SimpleNamespace(id=SOURCE, entity=member)])
+    assert not listener.resolved
+
+
+def test_auto_pause_rechecks_exclusions_between_sources(bot, db, settings):
+    markup = deliver(bot, settings)
+    with db.conn:
+        db.conn.execute("UPDATE sources SET observed_seconds=?", (30 * 86400,))
+    maintenance = Maintenance(db, replace(settings, source_quality_min_messages=1), bot)
+    candidates = db.auto_pause_candidates(30)
+    assert set(candidates) == {SOURCE, OTHER}
+    assert [s["chat_id"] for s in db.source_health(chat_id=SOURCE)] == [SOURCE]
+    click(bot, markup)
+    bot.chat_manager.pipeline.handle(replace(incoming(1, OTHER), text="Поговорим о погоде"))
+    for chat_id in candidates:
+        maintenance.assess_sources(chat_id)
+    assert db.source(SOURCE)["pause_reason"] == "excluded"
+    assert db.source(OTHER)["enabled"] and not db.source(OTHER)["analysis_enabled"]
+    assert not db.auto_pause_candidates(30)
+    assert len(db.pending_system_notifications()) == 1

@@ -305,8 +305,15 @@ class Database(SemanticStorage):
             self.conn.execute("UPDATE sources SET observed_seconds=observed_seconds+? WHERE enabled=1 AND analysis_enabled=1", (elapsed,))
             self.conn.execute("INSERT OR REPLACE INTO runtime_state VALUES('source_health_tick',?)", (str(now),))
 
-    def source_health(self, days: int = 30) -> list[dict]:
-        rows=self.conn.execute("""SELECT s.*,
+    def auto_pause_candidates(self, days: int) -> list[int]:
+        return [r["chat_id"] for r in self.conn.execute("""SELECT chat_id FROM sources
+            WHERE enabled=1 AND analysis_enabled=1 AND pinned=0 AND observed_seconds>=?""",
+            (days * 86400,))]
+
+    def source_health(self, days: int = 30, *, chat_id: int | None = None) -> list[dict]:
+        where = "WHERE s.chat_id=?" if chat_id is not None else ""
+        params = (f"-{int(days)} days",) + ((chat_id,) if chat_id is not None else ())
+        rows=self.conn.execute(f"""SELECT s.*,
             COUNT(DISTINCT m.text_hash) AS unique_messages,
             COUNT(DISTINCT CASE WHEN v.label IN ('direct','indirect')
                 AND COALESCE(l.status,parent.status,'new')<>'rejected' THEN m.text_hash END) AS useful,
@@ -318,7 +325,8 @@ class Database(SemanticStorage):
             LEFT JOIN semantic_jobs j ON j.message_id=m.id
             LEFT JOIN leads l ON l.message_id=m.id
             LEFT JOIN leads parent ON parent.id=v.duplicate_of
-            GROUP BY s.chat_id ORDER BY useful DESC,unique_messages DESC""", (f"-{int(days)} days",)).fetchall()
+            {where}
+            GROUP BY s.chat_id ORDER BY useful DESC,unique_messages DESC""", params).fetchall()
         return [dict(r) for r in rows]
 
     # Requests survive container rebuilds; invite links stay in the data volume.

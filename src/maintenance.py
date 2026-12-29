@@ -64,9 +64,9 @@ class Maintenance:
                 self.db.conn.execute("INSERT OR REPLACE INTO runtime_state VALUES('monthly_report_next_period',?)", (cursor,))
             self.notifier.wakeup()
 
-    def assess_sources(self) -> None:
+    def assess_sources(self, chat_id: int | None = None) -> None:
         days=self.settings.source_quality_days
-        for source in self.db.source_health(days):
+        for source in self.db.source_health(days, chat_id=chat_id):
             if (not source["enabled"] or not source["analysis_enabled"] or source["pinned"]
                     or source["observed_seconds"]<days*86400
                     or source["unique_messages"]<self.settings.source_quality_min_messages
@@ -86,7 +86,10 @@ class Maintenance:
                 self.db.source_health_tick()
                 self.digest()
                 self.monthly_report()
-                self.assess_sources()
+                # A full archive scan can block Telegram callbacks for over a minute.
+                for chat_id in self.db.auto_pause_candidates(self.settings.source_quality_days):
+                    self.assess_sources(chat_id)
+                    await asyncio.sleep(0.01)
             except Exception:
                 log.exception("Maintenance error")
             await asyncio.sleep(60)

@@ -25,21 +25,32 @@ async def metrics_loop(metrics: Metrics, interval: int = 3600) -> None:
         await asyncio.sleep(interval)
         metrics.log_summary()
 
+async def resolve_sources(listener: Listener, db: Database, dialogs=()) -> list:
+    # Local membership from get_dialogs remains usable while Telegram limits lookups.
+    available = listener.resolve_dialogs(dialogs)
+    previous = float(db.runtime_value("source_resolve_after") or 0)
+    listener.retry_after = max(listener.retry_after, previous)
+    available.extend(await listener.resolve_chats())
+    if listener.retry_after > max(time.time(), previous):
+        db.set_runtime_value("source_resolve_after", str(listener.retry_after))
+    return available
+
 async def restore_sources(listener: Listener, pipeline: Pipeline, db: Database) -> None:
     """Retry unavailable sources after temporary startup errors, without joining them."""
     while True:
         await asyncio.sleep(60)
         if max(listener.retry_after, db.source_cooldown_until()) > time.time():
             continue
+        dialogs = ()
         if any(c.chat_id not in listener.resolved and not c.username for c in listener.chats):
             try:
-                await listener.client.get_dialogs()
+                dialogs = await listener.client.get_dialogs()
             except FloodWaitError as exc:
                 listener.retry_after = time.time() + exc.seconds + 1
                 continue
             except (RPCError, OSError):
                 continue
-        for chat in await listener.resolve_chats():
+        for chat in await resolve_sources(listener, db, dialogs):
             pipeline.register_chat(chat)
             db.upsert_source(chat)
 
@@ -87,9 +98,10 @@ async def run() -> None:
     # StringSession does not retain the entity cache between container rebuilds.
     # Loading dialogs restores access hashes needed to resolve private chat IDs.
     startup_retry_after = db.source_cooldown_until()
+    dialogs = ()
     if startup_retry_after <= time.time():
         try:
-            await client.get_dialogs()
+            dialogs = await client.get_dialogs()
         except FloodWaitError as exc:
             startup_retry_after = time.time() + exc.seconds + 1
             log.warning("Dialog preload limited for %s seconds", exc.seconds)
@@ -98,7 +110,7 @@ async def run() -> None:
 
     listener = Listener(client, cfg.enabled_chats(), pipeline.handle)
     listener.retry_after = startup_retry_after
-    available = await listener.resolve_chats()
+    available = await resolve_sources(listener, db, dialogs)
     if not available:
         log.warning("No available chats yet. Add sources by sending links to the bot.")
 
